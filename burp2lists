@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage(){
+  cat <<'USAGE'
+Usage:
+  burp2lists -i INPUT.txt -o OUT_DIR [--base-url https://example.com]
+
+Input:
+  A text file containing URLs or host:port lines (e.g. Burp 'Copy URLs', logs, etc.)
+
+Output (OUT_DIR):
+  urls.txt          - normalized unique URLs
+  hosts.txt         - unique hostnames
+  hosts_with_port.txt - host:port (when present)
+  paths.txt         - unique paths (no query)
+  params.txt        - unique parameter names
+
+Notes:
+  - This is input hygiene, not a scanner.
+  - It does NOT do scope logic.
+USAGE
+}
+
+IN=""; OUT=""; BASE_URL=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -i|--input) IN="$2"; shift 2;;
+    -o|--out) OUT="$2"; shift 2;;
+    --base-url) BASE_URL="$2"; shift 2;;
+    -h|--help) usage; exit 0;;
+    *) echo "Unknown arg: $1"; usage; exit 2;;
+  esac
+done
+
+[[ -n "$IN" && -n "$OUT" ]] || { usage; exit 2; }
+mkdir -p "$OUT"
+
+# Normalize lines into URLs when possible.
+# Accept:
+#  - full URLs
+#  - host:port
+#  - host
+# If BASE_URL provided, relative paths will be joined against it.
+python3 - <<'PY' "$IN" "$OUT" "$BASE_URL"
+import re, sys, urllib.parse
+from pathlib import Path
+
+inp, outdir, base_url = sys.argv[1], sys.argv[2], sys.argv[3]
+
+raw = Path(inp).read_text(encoding='utf-8', errors='ignore').splitlines()
+
+urls = []
+
+def norm_url(u: str) -> str | None:
+    u = u.strip()
+    if not u or u.startswith('#'):
+        return None
+
+    # relative path
+    if base_url and u.startswith('/'):
+        return urllib.parse.urljoin(base_url, u)
+
+    # already URL
+    if re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*://', u):
+        return u
+
+    # host:port or host
+    if re.match(r'^[a-zA-Z0-9.-]+(:\d+)?$', u):
+        scheme = 'https'
+        return f"{scheme}://{u}"
+
+    return None
+
+for line in raw:
+    u = norm_url(line)
+    if u:
+        # strip fragment
+        parts = urllib.parse.urlsplit(u)
+        if not parts.netloc:
+            continue
+        # normalize scheme+netloc+path+query
+        scheme = parts.scheme.lower() or 'https'
+        netloc = parts.netloc.lower()
+        path = parts.path or '/'
+        query = parts.query
+        urls.append(urllib.parse.urlunsplit((scheme, netloc, path, query, '')))
+
+# unique preserve order
+seen=set(); uniq=[]
+for u in urls:
+    if u not in seen:
+        seen.add(u); uniq.append(u)
+
+hosts=set(); hosts_with_port=set(); paths=set(); params=set()
+for u in uniq:
+    p = urllib.parse.urlsplit(u)
+    host = p.hostname or ''
+    if host:
+        hosts.add(host)
+        if p.port:
+            hosts_with_port.add(f"{host}:{p.port}")
+    paths.add(p.path or '/')
+    q = urllib.parse.parse_qs(p.query, keep_blank_values=True)
+    for k in q.keys():
+        if k:
+            params.add(k)
+
+Path(outdir, 'urls.txt').write_text('\n'.join(sorted(uniq)), encoding='utf-8')
+Path(outdir, 'hosts.txt').write_text('\n'.join(sorted(hosts)), encoding='utf-8')
+Path(outdir, 'hosts_with_port.txt').write_text('\n'.join(sorted(hosts_with_port)), encoding='utf-8')
+Path(outdir, 'paths.txt').write_text('\n'.join(sorted(paths)), encoding='utf-8')
+Path(outdir, 'params.txt').write_text('\n'.join(sorted(params)), encoding='utf-8')
+
+print(f"Wrote: {outdir}/urls.txt ({len(uniq)})")
+print(f"Wrote: {outdir}/hosts.txt ({len(hosts)})")
+print(f"Wrote: {outdir}/params.txt ({len(params)})")
+PY
